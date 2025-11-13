@@ -9,20 +9,25 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/media/h264reader"
 	"github.com/pion/webrtc/v4/pkg/media/oggreader"
+	cors "github.com/rs/cors/wrapper/gin"
 )
 
 const (
@@ -32,7 +37,77 @@ const (
 	h264FrameDuration = time.Millisecond * 33
 )
 
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin: func(r *http.Request) bool {
+		return true
+	},
+}
+
 func main() { //nolint
+	// Added by: Alfredo Luzón
+	// Handle signaling using websockets
+	router := gin.New()
+
+	router.Use(cors.AllowAll())
+
+	router.GET("session", func(ctx *gin.Context) {
+		// Open websocket session
+		if connection, err := upgrader.Upgrade(ctx.Writer, ctx.Request, nil); err == nil {
+			go func(connection *websocket.Conn) {
+				defer connection.Close()
+
+				for {
+					messageType, message, err := connection.ReadMessage()
+					if err != nil {
+						fmt.Println("error receiving message")
+						continue
+					}
+
+					fmt.Printf("Received: \n%s\n====\n", message)
+
+					if strings.HasPrefix(string(message), "{") {
+						stream := strings.NewReader(string(message))
+						decoder := json.NewDecoder(stream)
+
+						offer := webrtc.SessionDescription{}
+						if err := decoder.Decode(&offer); err == nil {
+							sdpChannel := make(chan *webrtc.SessionDescription)
+							go OpenWebRTCSessionAndPlay(&offer, sdpChannel)
+							localDescription := <-sdpChannel
+
+							var buffer bytes.Buffer
+							encoder := json.NewEncoder(&buffer)
+							if err := encoder.Encode(*localDescription); err != nil {
+								fmt.Println("Error encoding JSON:", err)
+								continue
+							}
+
+							message = buffer.Bytes()
+							fmt.Println("got loacl description: " + string(message))
+						} else {
+							fmt.Println("error decoding offer: " + err.Error())
+						}
+					}
+
+					err = connection.WriteMessage(messageType, []byte(base64.StdEncoding.EncodeToString(message)))
+					if err != nil {
+						fmt.Printf("error writing message")
+						continue
+					}
+				}
+			}(connection)
+		} else {
+			fmt.Println("couldn't open websocket connexion: \n" + err.Error())
+		}
+	})
+
+	// router.RunTLS(":1234", "C:/Users/Alfredo Luzón/source/repos/fiddle/ssl/cert.pem", "C:/Users/Alfredo Luzón/source/repos/fiddle/ssl/key.pem")
+	router.Run(":1234")
+}
+
+func OpenWebRTCSessionAndPlay(offer *webrtc.SessionDescription, sdpChannel chan *webrtc.SessionDescription) {
 	// Assert that we have an audio or video file
 	_, err := os.Stat(videoFileName)
 	haveVideoFile := !os.IsNotExist(err)
@@ -55,11 +130,6 @@ func main() { //nolint
 	if err != nil {
 		panic(err)
 	}
-	defer func() {
-		if cErr := peerConnection.Close(); cErr != nil {
-			fmt.Printf("cannot close peerConnection: %v\n", cErr)
-		}
-	}()
 
 	iceConnectedCtx, iceConnectedCtxCancel := context.WithCancel(context.Background())
 
@@ -141,6 +211,7 @@ func main() { //nolint
 		// Read incoming RTCP packets
 		// Before these packets are returned they are processed by interceptors. For things
 		// like NACK this needs to be called.
+		// (!) Not needed for basic audio calls ... needed for full compliance with WebRTC spec and reliability (handling packet loss)
 		go func() {
 			rtcpBuf := make([]byte, 1500)
 			for {
@@ -176,8 +247,12 @@ func main() { //nolint
 			for ; true; <-ticker.C {
 				pageData, pageHeader, oggErr := ogg.ParseNextPage()
 				if errors.Is(oggErr, io.EOF) {
-					fmt.Printf("All audio pages parsed and sent")
-					os.Exit(0)
+					fmt.Printf("All audio pages parsed and sent\n")
+					// os.Exit(0)
+					if cErr := peerConnection.Close(); cErr != nil {
+						fmt.Printf("cannot close peerConnection: %v\n", cErr)
+					}
+					return
 				}
 
 				if oggErr != nil {
@@ -220,39 +295,61 @@ func main() { //nolint
 		}
 	})
 
-	// Wait for the offer to be pasted
-	offer := webrtc.SessionDescription{}
-	decode(readUntilNewline(), &offer)
+	// // Wait for the offer to be pasted
+	// offer := webrtc.SessionDescription{}
+	// decode(readUntilNewline(), &offer)
 
-	// Set the remote SessionDescription
-	if err = peerConnection.SetRemoteDescription(offer); err != nil {
-		panic(err)
+	// // Set the remote SessionDescription
+	// if err = peerConnection.SetRemoteDescription(offer); err != nil {
+	// 	panic(err)
+	// }
+
+	// // Create answer
+	// answer, err := peerConnection.CreateAnswer(nil)
+	// if err != nil {
+	// 	panic(err)
+	// }
+
+	// // Create channel that is blocked until ICE Gathering is complete
+	// gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
+
+	// // Sets the LocalDescription, and starts our UDP listeners
+	// if err = peerConnection.SetLocalDescription(answer); err != nil {
+	// 	panic(err)
+	// }
+
+	// // Block until ICE Gathering is complete, disabling trickle ICE
+	// // we do this because we only can exchange one signaling message
+	// // in a production application you should exchange ICE Candidates via OnICECandidate
+	// <-gatherComplete
+
+	// // Output the answer in base64 so we can paste it in browser
+	// fmt.Println(encode(peerConnection.LocalDescription()))
+
+	// // Block forever
+	// select {}
+
+	if err = peerConnection.SetRemoteDescription(*offer); err != nil {
+		fmt.Println("webrtc error setting remote description: " + err.Error())
+		return
 	}
 
-	// Create answer
 	answer, err := peerConnection.CreateAnswer(nil)
 	if err != nil {
-		panic(err)
+		fmt.Println("webrtc error creating answer description: " + err.Error())
+		return
 	}
 
-	// Create channel that is blocked until ICE Gathering is complete
 	gatherComplete := webrtc.GatheringCompletePromise(peerConnection)
 
-	// Sets the LocalDescription, and starts our UDP listeners
 	if err = peerConnection.SetLocalDescription(answer); err != nil {
-		panic(err)
+		fmt.Println("webrtc error setting local description: " + err.Error())
+		return
 	}
 
-	// Block until ICE Gathering is complete, disabling trickle ICE
-	// we do this because we only can exchange one signaling message
-	// in a production application you should exchange ICE Candidates via OnICECandidate
 	<-gatherComplete
 
-	// Output the answer in base64 so we can paste it in browser
-	fmt.Println(encode(peerConnection.LocalDescription()))
-
-	// Block forever
-	select {}
+	sdpChannel <- peerConnection.LocalDescription()
 }
 
 // Read from stdin until we get a newline.
